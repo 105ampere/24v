@@ -910,12 +910,21 @@ function setSync(st){const el=document.getElementById('syncPill'); if(!el) retur
   const M={local:'💾 이 기기에만 저장 중',loading:'☁️ 불러오는 중…',saving:'☁️ 저장 중…',ok:'☁️ Firebase에 저장됨',offline:'⚠️ 오프라인 · 연결되면 저장',err:'⚠️ 저장 실패 · 이 기기에만 저장',nosdk:'⚠️ Firebase 못 불러옴 · 이 기기에만 저장',slow:'⚠️ Firebase 연결 안 됨 · 이 기기에만 저장',denied:'⚠️ Firebase 권한 없음 · 이 기기에만 저장'};
   el.textContent=M[st]||st; el.classList.toggle('err',['err','offline','nosdk','slow','denied'].includes(st));}
 function fbFail(e){ const c=String((e&&(e.code||e.message))||''); console.warn('[sjpt] Firebase 오류:',c); if(/permission/i.test(c)){ fbDenied=true; setSync('denied'); } else setSync('err'); }
-function pushRemote(){ if(!fbRef||fbDenied) return; clearTimeout(pushRemote._t);
-  pushRemote._t=setTimeout(()=>{ const data=JSON.parse(JSON.stringify(S)); const k=stable(normalizeS(JSON.parse(JSON.stringify(S)))); if(k===lastSync) return;
+/* SDK(gstatic)를 못 받는 환경(회사 PC 등)에서는 Firebase 주소에 직접 저장하는 방식(REST)으로 바꿔요 */
+let restMode=false, restBusy=0;
+const restBase=()=>FIREBASE_CONFIG.databaseURL.replace(/\/+$/,'')+'/'+FIREBASE_PATH;
+function restReq(path,method,body){ restBusy++;
+  return fetch(restBase()+path+'.json',{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'})
+    .then(r=>{ if(!r.ok) throw {code:(r.status===401||r.status===403)?'permission_denied':'http '+r.status}; return r.json(); })
+    .finally(()=>{restBusy--}); }
+function canSync(){ return (fbRef||restMode)&&!fbDenied; }
+function pushRemote(){ if(!canSync()) return; clearTimeout(pushRemote._t);
+  pushRemote._t=setTimeout(()=>{ pushRemote._t=null; const data=JSON.parse(JSON.stringify(S)); const k=stable(normalizeS(JSON.parse(JSON.stringify(S)))); if(k===lastSync) return;
     lastSync=k; setSync('saving'); delete data.noteLyrics;   // 가사는 곡마다 따로 저장해서, 오래된 화면이 전체를 덮어써도 지워지지 않게 해요
-    fbRef.update(data).then(()=>setSync('ok')).catch(e=>{ lastSync=''; fbFail(e); }); },1500); }
-function pushLyric(id){ if(!fbRef||fbDenied) return; const v=(S.noteLyrics||{})[id];
-  fbRef.child('noteLyrics/'+id).set(v&&v.trim()?v:null).then(()=>setSync('ok')).catch(e=>fbFail(e)); }
+    (restMode?restReq('','PATCH',data):fbRef.update(data)).then(()=>setSync('ok')).catch(e=>{ lastSync=''; fbFail(e); }); },1500); }
+function pushLyric(id){ if(!canSync()) return; const v=(S.noteLyrics||{})[id]; const val=v&&v.trim()?v:null;
+  (restMode?restReq('/noteLyrics/'+encodeURIComponent(id),val===null?'DELETE':'PUT',val===null?undefined:val):fbRef.child('noteLyrics/'+id).set(val))
+    .then(()=>setSync('ok')).catch(e=>fbFail(e)); }
 function mergeS(r,l){ // 처음 연결할 때만: 두 기록을 합쳐서 어느 쪽도 잃지 않게
   const o=normalizeS(JSON.parse(JSON.stringify(r)));
   Object.keys(l.known).forEach(k=>{if(!(k in o.known))o.known[k]=l.known[k]; else if(l.known[k])o.known[k]=1});
@@ -935,14 +944,8 @@ function refreshAll(){ try{ renderStats(); drawAns(); renderCal(); drawDay(); dr
   if(id==='notes') drawNotes();
   if(id==='cards') drawCard();
 }catch(e){} }
-function initFirebase(){
-  if(!FIREBASE_CONFIG.databaseURL){ setSync('local'); return; }
-  if(!window.firebase){ setSync('nosdk'); return; }
-  try{ firebase.initializeApp(FIREBASE_CONFIG); fbRef=firebase.database().ref(FIREBASE_PATH); }catch(e){ setSync('err'); return; }
-  setSync('loading');
-  setTimeout(()=>{ if(firstSnap) setSync('slow'); },12000);
-  fbRef.on('value', snap=>{
-    const v=snap.val();
+function onRemote(v){
+    
     if(v===null){ firstSnap=false; lastSync=''; pushRemote(); return; }   // 처음 쓰는 경우: 이 기기 기록을 올려요
     let next=normalizeS(v);
     if(firstSnap){ firstSnap=false; const merged=mergeS(next,S); Object.keys(merged.noteLyrics).forEach(id=>{ if(merged.noteLyrics[id]!==next.noteLyrics[id]){ S.noteLyrics[id]=merged.noteLyrics[id]; pushLyric(id); } }); if(stable(merged)!==stable(next)){ S=merged; lastSync=''; try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){} refreshAll(); pushRemote(); return; } }
@@ -950,7 +953,20 @@ function initFirebase(){
     S=next; lastSync=k; try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
     const t=dkey(new Date()); if(!S.days.includes(t)){S.days.push(t)}
     refreshAll(); setSync('ok');
-  }, e=>fbFail(e));
+}
+function restPull(){ if(restBusy||pushRemote._t) return;   // 저장 중일 땐 건너뛰어 방금 고친 내용이 되돌아가지 않게
+  restReq('','GET').then(v=>onRemote(v)).catch(e=>{ if(firstSnap){ firstSnap=false; } fbFail(e); }); }
+function initRest(){ restMode=true; setSync('loading'); restPull();
+  setInterval(()=>{ if(!document.hidden) restPull(); },15000);
+  document.addEventListener('visibilitychange',()=>{ if(!document.hidden) restPull(); });
+  window.addEventListener('focus',()=>restPull()); }
+function initFirebase(){
+  if(!FIREBASE_CONFIG.databaseURL){ setSync('local'); return; }
+  if(!window.firebase){ initRest(); return; }
+  try{ firebase.initializeApp(FIREBASE_CONFIG); fbRef=firebase.database().ref(FIREBASE_PATH); }catch(e){ initRest(); return; }
+  setSync('loading');
+  setTimeout(()=>{ if(firstSnap) setSync('slow'); },12000);
+  fbRef.on('value', snap=>onRemote(snap.val()), e=>fbFail(e));
   firebase.database().ref('.info/connected').on('value',s=>{ if(s.val()===true){ if(!firstSnap) setSync('ok'); } else if(!firstSnap) setSync('offline'); });
 }
 function save(){saveRaw(); renderStats(); if(typeof renderCal==='function') renderCal();}
